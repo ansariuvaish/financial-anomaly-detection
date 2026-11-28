@@ -1,0 +1,5 @@
+data/anomaly.db
+.streamlit/secrets.toml
+__pycache__/
+.pytest_cache/
+tests/test.db

@@ -1,11 +1,13 @@
 import json
 from pathlib import Path
 
-import joblib
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+
+from core.engine import ACTIVE
+from views import evidence, live, ops, queue
 
 st.set_page_config(page_title="Anomaly Lens | Fraud Detection", page_icon="🛡️", layout="wide")
 BASE = Path(__file__).parent
@@ -21,29 +23,6 @@ def load():
 D = load()
 
 
-@st.cache_resource
-def load_bundle():
-    return joblib.load(BASE / "models" / "bundle.joblib")
-
-
-def score_all(raw_df, b):
-    X = raw_df[b["feature_names"]].copy()
-    X["Amount"] = np.log1p(X["Amount"])
-    Z = b["scaler"].transform(X)
-    m = b["models"]
-    pca = m["PCA recon. error"]
-    return {"Mahalanobis": m["Mahalanobis"].mahalanobis(Z),
-            "PCA recon. error": ((Z - pca.inverse_transform(pca.transform(Z))) ** 2).sum(axis=1),
-            "Gaussian Mixture": -m["Gaussian Mixture"].score_samples(Z),
-            "LOF": -m["LOF"].score_samples(Z)}
-
-
-@st.cache_data(show_spinner=False)
-def scored(raw_df, method):
-    """Same maths as score_all; cached so widget clicks do not re-score the whole file."""
-    return score_all(raw_df, load_bundle())[method]
-
-
 META = D["meta"]
 GRID = np.array(D["grid"])
 N_POS, N_NEG = META["n_test_fraud"], META["n_test_normal"]
@@ -51,161 +30,12 @@ M = pd.DataFrame(D["metrics"]).sort_values("auprc", ascending=False).reset_index
 for c in ["precision", "recall", "f1", "tp", "fp", "fn"]:
     if c not in M.columns:
         M[c] = np.nan
+M = M[M["method"].isin(ACTIVE)].reset_index(drop=True)  # the dashboard focuses on the three best detectors
 BEST = M.iloc[0]
 
-# ------------------------------------------------------------------ theme
-COL = dict(bg="#0B1220", side="#111827", card="#172033", line="#243049", text="#F8FAFC",
-           muted="#94A3B8", primary="#38BDF8", good="#10B981", warn="#F59E0B", bad="#EF4444")
-TONES = {"primary": (COL["primary"], "rgba(56,189,248,.14)"), "good": (COL["good"], "rgba(16,185,129,.14)"),
-         "warn": (COL["warn"], "rgba(245,158,11,.14)"), "bad": (COL["bad"], "rgba(239,68,68,.14)"),
-         "muted": (COL["muted"], "rgba(148,163,184,.14)")}
-# one fixed colour per detector, reused in every chart
-DET = {"PCA recon. error": "#38BDF8", "Gaussian Mixture": "#10B981", "LOF": "#F59E0B",
-       "Mahalanobis": "#A78BFA", "Isolation Forest": "#F472B6", "One-Class SVM": "#FB923C",
-       "Z-score": "#94A3B8", "IQR": "#E2E8F0"}
+from ui import COL, DET, ICONS, _svg, callout, cards, header, inject_css, section, style  # noqa: E402
 
-
-def _svg(inner, size=18):
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" viewBox="0 0 24 24" fill="none" '
-            f'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{inner}</svg>')
-
-
-ICONS = {
-    "database": '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/>',
-    "alert": '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
-    "trend": '<polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/>',
-    "target": '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
-    "check": '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
-    "bell": '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
-    "x": '<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>',
-    "scale": '<line x1="12" x2="12" y1="3" y2="21"/><path d="M5 7h14"/><path d="m5 7-3 8a4 4 0 0 0 6 0z"/><path d="m19 7-3 8a4 4 0 0 0 6 0z"/>',
-    "layers": '<path d="m12 2 10 5-10 5L2 7z"/><path d="m2 12 10 5 10-5"/><path d="m2 17 10 5 10-5"/>',
-    "shield": '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
-}
-
-CSS = """
-<style>
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap');
-#MainMenu, footer {visibility:hidden;}
-header[data-testid="stHeader"] {background:transparent;}
-.stApp, .stApp [data-testid="stMarkdownContainer"], .stApp label, .stApp button, .stApp input, .stApp textarea
-  {font-family:'IBM Plex Sans', -apple-system, 'Segoe UI', sans-serif;}
-.block-container {padding-top:1.6rem; padding-bottom:3rem; max-width:1400px;}
-
-/* sidebar */
-[data-testid="stSidebar"] {border-right:1px solid #243049;}
-.brand {display:flex; align-items:center; gap:10px; font-size:1.3rem; font-weight:700; color:#F8FAFC;}
-.brand .logo {display:inline-flex; width:34px; height:34px; border-radius:9px; align-items:center; justify-content:center;
-  background:rgba(56,189,248,.15); color:#38BDF8;}
-.brand small {display:block; font-size:.74rem; font-weight:400; color:#94A3B8; margin-top:1px;}
-.status {display:flex; align-items:center; gap:8px; margin:14px 0 6px; font-size:.82rem; color:#94A3B8;}
-.status i {width:8px; height:8px; border-radius:50%; background:#10B981; box-shadow:0 0 0 3px rgba(16,185,129,.18);}
-.navlabel {font-size:.8rem; color:#94A3B8; margin:18px 0 4px; font-weight:500;}
-[data-testid="stSidebar"] [role="radiogroup"] {gap:2px;}
-[data-testid="stSidebar"] label[data-baseweb="radio"] {padding:9px 12px; border-radius:9px; width:100%; margin:0;}
-[data-testid="stSidebar"] label[data-baseweb="radio"] > div:first-child {display:none;}
-[data-testid="stSidebar"] label[data-baseweb="radio"]:hover {background:rgba(148,163,184,.10);}
-[data-testid="stSidebar"] label[data-baseweb="radio"]:has(input:checked) {background:rgba(56,189,248,.14);}
-[data-testid="stSidebar"] label[data-baseweb="radio"]:has(input:checked) p {color:#38BDF8; font-weight:600;}
-.sidenote {font-size:.76rem; color:#7C8AA5; line-height:1.55; margin-top:22px; padding-top:14px; border-top:1px solid #243049;}
-
-/* page header */
-.phead {padding-bottom:14px; margin-bottom:22px; border-bottom:1px solid #243049;}
-.ptitle {font-size:2.35rem; font-weight:700; letter-spacing:-.02em; line-height:1.15; margin:0; color:#F8FAFC;}
-.psub {color:#94A3B8; font-size:1rem; margin:8px 0 0; max-width:900px;}
-.sec {font-size:1.2rem; font-weight:600; margin:2rem 0 .7rem; color:#F8FAFC;}
-.sec.first {margin-top:.2rem;}
-.hint {color:#94A3B8; font-size:.86rem; line-height:1.55; margin-top:2px;}
-
-/* KPI cards */
-.kpi {background:#172033; border:1px solid #243049; border-radius:12px; padding:16px 18px 15px;
-  box-shadow:inset 3px 0 0 var(--ac); min-height:176px;}
-.kh {display:flex; justify-content:space-between; align-items:center;}
-.kl {color:#94A3B8; font-size:.86rem; font-weight:500;}
-.ki {display:inline-flex; width:32px; height:32px; border-radius:9px; align-items:center; justify-content:center;}
-.kv {font-size:1.95rem; font-weight:700; line-height:1.2; margin-top:10px; color:#F8FAFC; font-variant-numeric:tabular-nums;}
-.ks {font-size:.8rem; color:#94A3B8; margin-top:3px;}
-
-/* callouts */
-.callout {background:#172033; border:1px solid #243049; border-left:4px solid #F59E0B; border-radius:10px;
-  padding:12px 16px; color:#CBD5E1; font-size:.88rem; line-height:1.55; margin:6px 0 14px;}
-.callout.info {border-left-color:#38BDF8;}
-.callout b {color:#F8FAFC;}
-
-/* leaderboard table */
-table.lb {width:100%; border-collapse:separate; border-spacing:0; font-size:.92rem; background:#172033;
-  border:1px solid #243049; border-radius:12px; overflow:hidden; font-variant-numeric:tabular-nums;}
-table.lb th {text-align:left; color:#94A3B8; font-weight:500; font-size:.8rem; padding:13px 14px;
-  background:#131C2E; border-bottom:1px solid #243049;}
-table.lb td {padding:14px; border-bottom:1px solid #1E2A42; color:#E2E8F0;}
-table.lb tr:last-child td {border-bottom:none;}
-table.lb th, table.lb td {border-left:none; border-right:none;}
-table.lb td:nth-child(2) {white-space:nowrap;}
-table.lb tr.top td {background:rgba(56,189,248,.08);}
-table.lb tr.top td:first-child {box-shadow:inset 3px 0 0 #38BDF8;}
-.badge {padding:3px 10px; border-radius:999px; font-size:.74rem; font-weight:600; border:1px solid; white-space:nowrap;}
-.ml {color:#38BDF8; border-color:rgba(56,189,248,.45); background:rgba(56,189,248,.10);}
-.st {color:#CBD5E1; border-color:#3B4A66; background:rgba(148,163,184,.10);}
-.best {color:#10B981; border-color:rgba(16,185,129,.5); background:rgba(16,185,129,.12); margin-left:8px;}
-.bw {display:inline-block; width:110px; height:7px; background:#243049; border-radius:4px; margin-right:10px;
-  overflow:hidden; vertical-align:middle;}
-.bar {display:block; height:100%; background:linear-gradient(90deg,#38BDF8,#10B981);}
-.dim {color:#4F5D78;} .ci {color:#7C8AA5; font-size:.78rem; margin-left:6px;}
-.dot {display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:9px; vertical-align:middle;}
-
-/* confusion-matrix legend */
-.term {display:flex; gap:12px; align-items:flex-start; padding:11px 0; border-bottom:1px solid #1E2A42;}
-.term:last-child {border-bottom:none;}
-.term .sw {width:12px; height:12px; border-radius:3px; margin-top:5px; flex:none;}
-.term b {color:#F8FAFC; font-size:.95rem;} .term span {display:block; color:#94A3B8; font-size:.85rem; line-height:1.5;}
-.term em {font-style:normal; color:#F8FAFC; font-weight:600; float:right; font-variant-numeric:tabular-nums;}
-
-/* streamlit containers */
-[data-testid="stVerticalBlockBorderWrapper"]:has(> div > [data-testid="stVerticalBlock"] .ctl) {}
-div[data-testid="stExpander"] {border:1px solid #243049; border-radius:12px; background:#172033; margin-bottom:10px;}
-div[data-testid="stExpander"] summary {padding:14px 18px;}
-div[data-testid="stExpander"] summary p {font-weight:600; font-size:1.02rem;}
-</style>
-"""
-st.markdown(CSS, unsafe_allow_html=True)
-
-
-# ------------------------------------------------------------------ helpers
-def kpi(label, value, sub="", tone="primary", icon="database"):
-    fg, bg = TONES[tone]
-    return (f'<div class="kpi" style="--ac:{fg}"><div class="kh"><span class="kl">{label}</span>'
-            f'<span class="ki" style="color:{fg};background:{bg}">{_svg(ICONS[icon])}</span></div>'
-            f'<div class="kv">{value}</div><div class="ks">{sub}</div></div>')
-
-
-def cards(items):
-    cols = st.columns(len(items), gap="medium")
-    for col, it in zip(cols, items):
-        col.markdown(kpi(*it), unsafe_allow_html=True)
-
-
-def header(title, sub):
-    st.markdown(f'<div class="phead"><div class="ptitle">{title}</div><div class="psub">{sub}</div></div>',
-                unsafe_allow_html=True)
-
-
-def section(text, first=False):
-    st.markdown(f'<div class="sec{" first" if first else ""}">{text}</div>', unsafe_allow_html=True)
-
-
-def callout(html, kind="warn"):
-    st.markdown(f'<div class="callout {"info" if kind == "info" else ""}">{html}</div>', unsafe_allow_html=True)
-
-
-def style(fig, h=380):
-    fig.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                      height=h, margin=dict(l=10, r=10, t=60, b=10), font=dict(color="#CBD5E1", size=13),
-                      title=dict(font=dict(size=17, color="#F8FAFC"), x=0, xanchor="left"),
-                      legend=dict(orientation="h", y=-0.18, font=dict(size=12)),
-                      hoverlabel=dict(bgcolor="#172033", bordercolor="#243049", font_color="#F8FAFC"))
-    fig.update_xaxes(gridcolor="#223049", zerolinecolor="#223049")
-    fig.update_yaxes(gridcolor="#223049", zerolinecolor="#223049")
-    return fig
+inject_css()
 
 
 def leaderboard(df):
@@ -235,8 +65,10 @@ def leaderboard(df):
 
 # ------------------------------------------------------------------ sidebar
 PAGES = {"Dashboard": ":material/dashboard:", "Model Performance": ":material/monitoring:",
-         "Threshold Analysis": ":material/tune:", "Live Transaction Scoring": ":material/bolt:",
-         "Methodology": ":material/menu_book:"}
+         "Threshold Analysis": ":material/tune:", "Cost Analysis": ":material/payments:", "Evidence": ":material/science:",
+         "Live Transaction Scoring": ":material/bolt:",
+         "Review Queue": ":material/fact_check:", "Actions & Policy": ":material/rule:",
+         "Operations": ":material/settings:", "Methodology": ":material/menu_book:"}
 with st.sidebar:
     st.markdown(f'<div class="brand"><span class="logo">{_svg(ICONS["shield"], 20)}</span>'
                 f'<div>Anomaly Lens<small>Statistical ML fraud detection</small></div></div>'
@@ -288,11 +120,10 @@ if page == "Dashboard":
                   "is the headline metric here.")
 
     section("Model leaderboard")
-    f1c, f2c, _sp = st.columns([1, 1, 2], gap="medium")
-    show = f1c.selectbox("Show", ["All methods", "ML detector", "Statistical baseline"])
+    f2c, _sp = st.columns([1, 3], gap="medium")
     sort_label = f2c.selectbox("Sort by", ["AUPRC", "ROC-AUC", "F1 Score"])
     sort = {"AUPRC": "auprc", "ROC-AUC": "roc_auc", "F1 Score": "f1"}[sort_label]
-    df = M if show == "All methods" else M[M["type"] == show]
+    df = M
     df = df.sort_values(sort, ascending=False, na_position="last")
     st.markdown(leaderboard(df), unsafe_allow_html=True)
     st.caption("AUPRC and ROC-AUC: full-train models. Precision, recall, F1, alerts: models refit on 75% of train, "
@@ -303,7 +134,7 @@ elif page == "Model Performance":
     header("Model performance",
            f"Curves computed from the test-set ranking at {len(GRID)} alert counts. "
            "Precision-recall is the honest view at a 0.17% fraud rate.")
-    names = list(D["curves"].keys())
+    names = [n for n in D["curves"] if n in ACTIVE]
     pc, _sp = st.columns([2, 3], gap="large")
     pick = pc.multiselect("Methods to compare", names, default=[m for m in M["method"] if m in names][:4])
     if not pick:
@@ -339,7 +170,7 @@ elif page == "Model Performance":
 elif page == "Threshold Analysis":
     header("Threshold analysis",
            "More alerts catch more frauds but raise more false alarms. Alerts are the N highest-scoring test transactions.")
-    ops = list(D["operating"].keys())
+    ops = [n for n in D["operating"] if n in ACTIVE]
     with st.container(border=True):
         c1, c2 = st.columns([1, 2], gap="large")
         method = c1.selectbox("Method", ops, index=ops.index("PCA recon. error") if "PCA recon. error" in ops else 0)
@@ -386,123 +217,19 @@ elif page == "Threshold Analysis":
                     f"<b>{a}</b><em>{v:,}</em><span>{b}</span></div></div>" for a, b, v, c in defs)
     right.markdown(f'<div class="sec first">How to read it</div>{terms}', unsafe_allow_html=True)
 
-# ------------------------------------------------------------------ Live Transaction Scoring
+# ------------------------------------------------------------------ Live scoring, review queue, policy, operations
+elif page == "Cost Analysis":
+    evidence.render_cost(D)
+elif page == "Evidence":
+    evidence.render_evidence()
 elif page == "Live Transaction Scoring":
-    header("Live transaction scoring",
-           "Upload transactions as a CSV and rank them by anomaly score. Same preprocessing, models and thresholds as the notebook.")
-    B = load_bundle()
-    need = B["feature_names"]
-    keys = list(B["models"].keys())
-    with st.container(border=True):
-        c1, c2 = st.columns([1, 2], gap="large")
-        method = c1.selectbox("Detector", keys, index=keys.index("PCA recon. error"))
-        use_demo = c1.button("Load demo file")
-        up = c2.file_uploader("Upload a CSV file", type="csv")
-        with st.expander("Supported format and required columns"):
-            st.markdown(
-                "- A CSV with a header row and one transaction per row, up to 100,000 rows.\n"
-                f"- **Required:** `{need[0]}` to `{need[-1]}` and `Amount`. All numeric, no missing values, `Amount` not negative.\n"
-                "- **Optional:** `Time` (ignored) and `Class` (0 = normal, 1 = fraud). With `Class`, the results show how many "
-                "labelled frauds were caught.")
-
-    raw, is_demo = None, False
-    if use_demo:
-        st.session_state["demo"] = True
-    if up is not None:
-        st.session_state["demo"] = False
-        try:
-            raw = pd.read_csv(up)
-        except Exception:
-            st.error("The file could not be read as a CSV. Check that it is comma-separated and has a header row.")
-    elif st.session_state.get("demo"):
-        raw, is_demo = pd.read_csv(BASE / "data" / "demo_transactions.csv"), True
-
-    if raw is None and up is None:
-        st.info("Upload a CSV or load the demo file to start scoring.")
-
-    if is_demo:
-        callout("<b>Demo sample, not a real-world rate.</b> 4,000 normal and 60 labelled fraud rows from the test set "
-                "(1.5% fraud, about 9x the real rate). Precision here looks better than it would on real traffic. "
-                "Real-rate results are on the Dashboard page.")
-
-    if raw is not None:
-        miss = [c for c in need if c not in raw.columns]
-        if len(raw) == 0:
-            st.error("The file has no rows.")
-        elif miss:
-            st.error(f"Missing required columns: {miss[:6]}{' ...' if len(miss) > 6 else ''}")
-        elif not all(pd.api.types.is_numeric_dtype(raw[c]) for c in need):
-            st.error("All required columns must be numeric. Remove text values and re-upload.")
-        elif raw[need].isnull().any().any():
-            st.error("The file has missing values in the required columns. Please clean it and re-upload.")
-        elif (raw["Amount"] < 0).any():
-            st.error("Amount must be non-negative.")
-        elif len(raw) > 100000:
-            st.error("Please upload at most 100,000 rows.")
-        else:
-            st.success(f"File checked: {len(raw):,} transactions, all {len(need)} required columns found.")
-            prog = st.progress(10, text="Scoring transactions...")
-            s = scored(raw, method)
-            prog.progress(80, text="Ranking results...")
-            thr = B["thresholds"][method]
-            out = raw.copy()
-            out.insert(0, "txn_id", ["TXN-%05d" % i for i in range(1, len(out) + 1)])
-            out["anomaly_score"] = s
-            out["threshold_utilization_pct"] = s / thr * 100
-            out["risk_level"] = np.where(s >= thr, "High", np.where(s >= 0.5 * thr, "Medium", "Low"))
-            out["detection_status"] = np.where(s >= thr, "Flagged", "Not flagged")
-            out = out.sort_values("anomaly_score", ascending=False).reset_index(drop=True)
-            lead = ["txn_id", "anomaly_score", "threshold_utilization_pct", "risk_level", "detection_status"]
-            out = out[lead + [c for c in out.columns if c not in lead]]
-            prog.progress(100, text="Done")
-            prog.empty()
-
-            n_f = int((out["detection_status"] == "Flagged").sum())
-            n_m = int((out["risk_level"] == "Medium").sum())
-            section("Results summary", first=True)
-            sub_lab = "enriched demo sample" if is_demo else "on this file"
-            c4 = (("Labelled frauds caught", f"{int(((out['detection_status'] == 'Flagged') & (out['Class'] == 1)).sum())} / "
-                   f"{int((out['Class'] == 1).sum())}",
-                   f"precision {int(((out['detection_status'] == 'Flagged') & (out['Class'] == 1)).sum()) / max(n_f, 1) * 100:.1f}%, {sub_lab}",
-                   "good", "check")
-                  if "Class" in out.columns else
-                  ("Detection threshold", f"{thr:.2f}", "anomaly score, chosen on validation data", "primary", "target"))
-            cards([("Transactions scored", f"{len(out):,}", f"detector: {method}", "primary", "layers"),
-                   ("Flagged", f"{n_f}", f"{n_f / len(out) * 100:.2f}% of file", "bad", "alert"),
-                   ("Medium risk", f"{n_m}", "display tier only", "warn", "bell"), c4])
-
-            section("Risk feed (top 25 by anomaly score)")
-            lvl = {"High": ("#EF4444", "rgba(239,68,68,.14)"), "Medium": ("#F59E0B", "rgba(245,158,11,.14)"),
-                   "Low": ("#10B981", "rgba(16,185,129,.14)")}
-            stt = {"Flagged": ("#EF4444", "rgba(239,68,68,.14)"), "Not flagged": ("#CBD5E1", "rgba(148,163,184,.10)")}
-            rows = ("<table class='lb'><tr><th>Transaction</th><th>Amount</th><th>Anomaly score</th>"
-                    "<th>Threshold utilization</th><th>Risk level</th><th>Detection status</th></tr>")
-            for _, r in out.head(25).iterrows():
-                lf, lb = lvl[r["risk_level"]]; sf, sb = stt[r["detection_status"]]
-                util = r["threshold_utilization_pct"]
-                rows += (f"<tr><td><b>{r['txn_id']}</b></td><td>${r['Amount']:,.2f}</td><td>{r['anomaly_score']:,.2f}</td>"
-                         f"<td><span class='bw'><span class='bar' style='width:{min(util, 100):.0f}%;background:{lf}'></span></span>"
-                         f"{util:,.0f}%</td>"
-                         f"<td><span class='badge' style='color:{lf};border-color:{lf};background:{lb}'>{r['risk_level']}</span></td>"
-                         f"<td><span class='badge' style='color:{sf};border-color:{sf};background:{sb}'>{r['detection_status']}</span></td></tr>")
-            st.markdown(rows + "</table>", unsafe_allow_html=True)
-            callout("<b>The anomaly score is not a fraud probability.</b> It is the detector's raw output, and higher means "
-                    "more unusual. Threshold utilization is the anomaly score as a percentage of the validation-chosen "
-                    "threshold (the bar stops at 100%). Medium risk (50-100% of the threshold) is a display tier, "
-                    "not a validated cut-off.", kind="info")
-
-            section("Download results")
-            with st.container(border=True):
-                d1, d2 = st.columns(2, gap="large")
-                d1.download_button("Download all scored results (CSV)", out.to_csv(index=False).encode(),
-                                   "scored_transactions.csv", "text/csv", use_container_width=True)
-                d2.download_button("Download flagged transactions only (CSV)",
-                                   out[out["detection_status"] == "Flagged"].to_csv(index=False).encode(),
-                                   "flagged_transactions.csv", "text/csv", use_container_width=True)
-
-            with st.expander("Full results with all features"):
-                flt = st.multiselect("Filter by risk level", ["High", "Medium", "Low"], default=["High"])
-                st.dataframe(out[out["risk_level"].isin(flt)].head(500), use_container_width=True)
+    live.render()
+elif page == "Review Queue":
+    queue.render()
+elif page == "Actions & Policy":
+    ops.render_policy()
+elif page == "Operations":
+    ops.render_ops()
 
 # ------------------------------------------------------------------ Methodology
 elif page == "Methodology":
@@ -547,3 +274,15 @@ elif page == "Methodology":
                    "- Test on raw financial features instead of PCA components.\n"
                    "- Tune One-Class SVM and Isolation Forest.\n"
                    "- Collect more labelled frauds to tighten the intervals.")
+    with st.expander("Detectors used in the dashboard"):
+        st.markdown("Eight detectors were screened in the notebook. The dashboard uses the **three best by test AUPRC**: PCA reconstruction error (primary), "
+                    "Gaussian Mixture and Local Outlier Factor.\n\n"
+                    "- **Consensus rule:** a transaction is flagged when at least 2 of the 3 detectors are over their own thresholds.\n"
+                    "- **Reasons:** for each flagged transaction, the three columns with the largest PCA reconstruction error, with how far each is from normal "
+                    "(standard deviations) and its share of the error. The columns V1 to V28 are anonymized, so reasons name a column, not a business cause.")
+    with st.expander("What happens after a transaction is flagged"):
+        st.markdown("1. **Tier:** Critical, High, Medium or Low, from the utilization, the number of detectors that agree, and the amount.\n"
+                    "2. **Action:** a recommended response per tier (hold, step-up verification, watch, allow). The playbook is an example.\n"
+                    "3. **Review:** analysts confirm or reject flags in the Review Queue.\n"
+                    "4. **Learn:** reviewed decisions give the live precision of alerts and a suggested cut-off, for a human to approve.\n"
+                    "5. **Record:** batches, reviews and alerts are stored in a database; reports can be exported as Excel or PDF; Slack and email alerts and a REST API are available.")
